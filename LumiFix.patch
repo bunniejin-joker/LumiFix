@@ -1,0 +1,389 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -80,6 +80,8 @@
+     TrafficDensity,
+     /// F9 performance overlay size relative to the monitor's text scale.
+     PanelScale,
++    /// LumiFix, evaluated once when the output size is known.
++    AdaptiveGiGrid,
+ }
+ 
+ impl Target {
+@@ -90,6 +92,7 @@
+         match self {
+             Target::Field { .. } | Target::OutputSize { .. } => None,
+             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
++            Target::AdaptiveGiGrid => Some("off"),
+             Target::UpscalerScale => Some("performance"),
+             Target::Sharpening => Some("0.2"),
+             Target::RayReconstruction => Some("off"),
+@@ -130,7 +133,8 @@
+             | Target::Hdr
+             | Target::CrowdDensity
+             | Target::TrafficDensity
+-            | Target::PanelScale => false,
++            | Target::PanelScale
++            | Target::AdaptiveGiGrid => false,
+         }
+     }
+ }
+@@ -459,6 +463,7 @@
+         choices: &[
+             c("native", 1.0),
+             c("ultra quality", 0.77),
++            c("quality plus", 0.704),
+             c("quality", 2.0 / 3.0),
+             c("balanced", 0.58),
+             c("performance", 0.5),
+@@ -466,6 +471,16 @@
+         ],
+         when: When::Reset,
+         env: Some("LARP_UPSCALER_SCALE"),
++    },
++    Setting {
++        key: "adaptive_gi_grid",
++        page: Page::Picture,
++        label: "LumiFix adaptive GI grid",
++        about: "Experimental. For DLSS and Ultra GI, try a coarser grid above 65,535 cells. May bring back flicker. Requires a restart.",
++        target: Target::AdaptiveGiGrid,
++        choices: SWITCH,
++        when: When::Start("LumiFix checks the GI grid at startup"),
++        env: None,
+     },
+     Setting {
+         key: "upscaler_sharpening",
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -73,6 +73,12 @@
+     /// When a change takes effect in this run. One of the layer's own
+     /// options does not go through the title's settings manager.
+     fn when(&self, live: bool) -> When {
++        if ADAPTIVE_GI.load(Ordering::Relaxed)
++            && (matches!(self.def.target, Target::Upscaler | Target::UpscalerScale)
++                || self.def.key == "global_illumination_quality")
++        {
++            return When::Start("LumiFix checks the GI grid at startup");
++        }
+         match self.def.when {
+             When::Now | When::Reset if !live && self.def.target.in_block() => {
+                 When::Start("no hook of the condition of the settings manager's update")
+@@ -131,6 +137,8 @@
+ /// A change waits for the manager's update: the one thing the update's
+ /// hook reads while none does.
+ static QUEUED: AtomicBool = AtomicBool::new(false);
++// No live changes to the input grid once render targets have been allocated.
++static ADAPTIVE_GI: AtomicBool = AtomicBool::new(false);
+ 
+ // Whole degrees, with zero reserved for the game's own camera. The camera
+ // reads this on its hot path, including during an uncommitted F10 preview.
+@@ -261,7 +269,7 @@
+             }
+             _ => None,
+         },
+-        Target::FirstPersonFov => None,
++        Target::FirstPersonFov | Target::AdaptiveGiGrid => None,
+         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+         Target::PanelScale => parse_panel_scale_env(&text),
+@@ -317,6 +325,7 @@
+         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
++        Target::AdaptiveGiGrid => ADAPTIVE_GI.store(value == Some(1.0), Ordering::Relaxed),
+         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+     }
+@@ -342,6 +351,7 @@
+         | Target::FirstPersonFov
+         | Target::ScreenEffect(_)
+         | Target::DrawScale
++        | Target::AdaptiveGiGrid
+         | Target::PanelScale
+         | Target::Field { .. }
+         | Target::OutputSize { .. } => String::new(),
+@@ -567,6 +577,17 @@
+         live: false,
+         applied: false,
+     });
++}
++
++/// Capture the startup choices before registering the output callback.
++/// The callback runs with the settings lock held.
++pub fn lumifix_requested() -> bool {
++    let guard = state();
++    let Some(s) = guard.as_ref() else { return false };
++    let value = |key: &str| s.opts.iter().find(|o| o.def.key == key).and_then(Opt::written);
++    value("adaptive_gi_grid") == Some(1.0)
++        && value("upscaler") == Some(1.0)
++        && value("global_illumination_quality") == Some(3.0)
+ }
+ 
+ /// The output size this run asks for (the environment's); `None` where the
+@@ -754,6 +775,7 @@
+             | Target::DrawScale
+             | Target::CrowdDensity
+             | Target::TrafficDensity
++            | Target::AdaptiveGiGrid
+             | Target::PanelScale => None,
+         }
+     }
+@@ -792,6 +814,7 @@
+             | Target::DrawScale
+             | Target::CrowdDensity
+             | Target::TrafficDensity
++            | Target::AdaptiveGiGrid
+             | Target::PanelScale => {}
+         }
+     }
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -381,6 +381,21 @@
+         crate::mip_bias::set_scale(Some(scale));
+     }
+     render
++}
++
++/// Size prediction for the first settings apply. Unlike render_size this
++/// must neither commit TAKEN nor set a texture bias before the title asks.
++pub fn selected_dlss_size(w: u32, h: u32) -> Option<(u32, u32)> {
++    let selected = selection();
++    if NOT_USED.get().is_some() || upscaler_of(selected) != DLSS || w < 16 || h < 16 {
++        return None;
++    }
++    let scale = f32::from_bits(selected as u32);
++    if !(scale > 0.0 && scale <= 1.0) {
++        return None;
++    }
++    let (x, y) = scaled_size(w.try_into().ok()?, h.try_into().ok()?, scale, DLSS);
++    Some((x.try_into().ok()?, y.try_into().ok()?))
+ }
+ 
+ fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -10,6 +10,7 @@
+ mod heap_events;
+ mod hooks;
+ mod inspect;
++mod lumifix;
+ mod mips;
+ mod mods;
+ mod pieces;
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -294,7 +294,8 @@
+         return;
+     }
+     let enlarged = enlarge_render_pools(c, base);
+-    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
++    let adaptive_gi = crate::lumifix::eligible(blake3_hex, larp_hle::settings::lumifix_requested());
++    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted), adaptive_gi);
+ }
+ 
+ fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
+@@ -442,6 +443,7 @@
+     base: usize,
+     enlarged: bool,
+     target: Option<crate::mods::UltrawideTarget>,
++    adaptive_gi: bool,
+ ) {
+     let sites = c.backbuffer_budget;
+     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+@@ -456,6 +458,11 @@
+         };
+         if enlarged && ready {
+             larp_hle::dlss::render_pools_ready(w, h);
++        }
++        if adaptive_gi {
++            // SAFETY: the build hash was checked during hook installation.
++            // The first settings apply precedes GI buffer allocation.
++            unsafe { crate::lumifix::on_first_output(base, w, h) };
+         }
+     });
+ }
+diff --git a/apps/larp/src/lumifix.rs b/apps/larp/src/lumifix.rs
+new file mode 100644
+--- /dev/null
++++ b/apps/larp/src/lumifix.rs
+@@ -0,0 +1,176 @@
++//! LumiFix by JokerXue (2026-12-14). GPL-3.0-or-later.
++//! The 65,535 cell budget is a hypothesis based on one indoor capture.
++//! GI layout reference: https://github.com/skuza-oss/vodka/pull/1123
++//! Only the Ultra pitch may change, on explicit opt-in at startup.
++use std::sync::atomic::{AtomicU64, Ordering};
++
++const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
++const ULTRA_ROW: usize = 0x06b4_d760 + 3 * 0x100;
++const STOCK: u64 = 8 | (1 << 32);
++const WIDER: u64 = 16 | (1 << 32);
++const BUDGET: u64 = u16::MAX as u64;
++const _: () = assert!(ULTRA_ROW.is_multiple_of(align_of::<AtomicU64>()));
++
++pub(super) fn eligible(hash: &str, requested: bool) -> bool {
++    requested && hash == BUILD
++}
++
++fn cells(w: u32, h: u32, pitch: u32) -> u64 {
++    u64::from(w.div_ceil(pitch)) * u64::from(h.div_ceil(pitch))
++}
++
++// Use a whole power-of-two cell. No change at 1440p render, or at
++// unsupported sizes where even the 16-pixel cell cannot fit.
++fn needs_wider(w: u32, h: u32) -> bool {
++    w >= 16 && h >= 16 && cells(w, h, 8) > BUDGET && cells(w, h, 16) <= BUDGET
++}
++
++fn widen(row: &AtomicU64) -> Result<(), u64> {
++    // Single conditional exchange in writable title data. Preserve the
++    // second word (1) and never override an already customised row.
++    row.compare_exchange(STOCK, WIDER, Ordering::SeqCst, Ordering::SeqCst)?;
++    match row.load(Ordering::SeqCst) {
++        WIDER => Ok(()),
++        v => Err(v),
++    }
++}
++
++/// # Safety
++/// The mapped image must be BUILD, at its first settings apply before
++/// GI is sized. The first eight bytes of the Ultra row are aligned .data.
++pub(super) unsafe fn on_first_output(base: usize, w: u32, h: u32) {
++    let Some((x, y)) = larp_hle::dlss::selected_dlss_size(w, h) else {
++        println!("LumiFix  GI stock: no confirmed DLSS size");
++        return;
++    };
++    let count = cells(x, y, 8);
++    let Some(at) = base.checked_add(ULTRA_ROW) else { return };
++    if base == 0 || !at.is_multiple_of(align_of::<AtomicU64>()) {
++        return;
++    }
++    // SAFETY: the verified image's aligned, writable 1.0.2.1 data row;
++    // scoped to this invocation, before the engine starts reading the grid.
++    let row = unsafe { AtomicU64::from_ptr(at as *mut u64) };
++    if !needs_wider(x, y) {
++        let current = row.load(Ordering::SeqCst);
++        if current == STOCK && count <= BUDGET {
++            println!("LumiFix  GI Ultra readback=8x1 output={w}x{h} render={x}x{y} cells={count} stock");
++        } else {
++            println!("LumiFix  GI unmodified row={current:#018x} render={x}x{y} cells={count}");
++        }
++        return;
++    }
++    match widen(row) {
++        Ok(()) => println!(
++            "LumiFix  GI Ultra readback=16x1 output={w}x{h} render={x}x{y} cells={count}->{}",
++            cells(x, y, 16)
++        ),
++        Err(v) => tracing::warn!("LumiFix: GI Ultra row mismatch {v:#018x}, no forced retry"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn build_and_profile_are_both_mandatory() {
++        assert!(!eligible("", true));
++        assert!(!eligible(BUILD, false));
++        assert!(eligible(BUILD, true));
++        assert_eq!(ULTRA_ROW, 0x06b4_da60);
++    }
++
++    #[test]
++    fn observed_band_and_render_grids() {
++        assert_eq!(cells(2704, 1520, 8), 64220);
++        assert!(!needs_wider(2704, 1520));
++        assert_eq!(cells(2960, 1664, 8), 76960);
++        assert_eq!(cells(2960, 1664, 16), 19240);
++        assert!(needs_wider(2960, 1664));
++        assert!(needs_wider(3840, 2160));
++        assert!(!needs_wider(2560, 1440));
++        assert!(!needs_wider(1280, 720));
++        assert!(!needs_wider(7680, 4320));
++        assert!(!needs_wider(0, 2160));
++        assert!(!needs_wider(u32::MAX, u32::MAX));
++    }
++
++    #[test]
++    fn rounded_edges_and_exact_limit() {
++        assert_eq!(cells(2040, 2056, 8), 65535);
++        assert!(!needs_wider(2040, 2056));
++        assert!(needs_wider(2041, 2056));
++        assert!(needs_wider(2040, 2057));
++        for w in (16..=7680).step_by(31) {
++            for h in (16..=4320).step_by(19) {
++                if needs_wider(w, h) {
++                    assert!(cells(w, h, 8) > BUDGET);
++                    assert!(cells(w, h, 16) <= BUDGET);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn refuses_custom_rows_and_repeated_writes() {
++        for v in [0, 8 | (2 << 32), 32 | (4 << 32), WIDER, u64::MAX] {
++            let row = AtomicU64::new(v);
++            assert_eq!(widen(&row), Err(v));
++            assert_eq!(row.load(Ordering::SeqCst), v);
++        }
++    }
++
++    #[test]
++    fn stock_pair_is_the_only_allowed_input() {
++        let row = AtomicU64::new(STOCK);
++        assert_eq!(widen(&row), Ok(()));
++        assert_eq!(row.load(Ordering::SeqCst).to_le_bytes(), [16, 0, 0, 0, 1, 0, 0, 0]);
++        assert_eq!(widen(&row), Err(WIDER));
++    }
++
++    // The settings and NGX state are process-wide. Run this test in isolation.
++    #[test]
++    #[ignore = "requires a Windows DLSS runtime and a compatible GPU"]
++    fn offline_dlss() {
++        let temp = std::env::temp_dir().join(format!("lumifix-{}-test.ini", std::process::id()));
++        let load = |mode: &str, grid: &str, gi: &str, upscaler: &str| {
++            let text = format!(
++                "[picture]\nupscaler = {upscaler}\nupscaler_mode = {mode}\n{grid}\n\
++                 [untested]\nglobal_illumination_quality = {gi}\n"
++            );
++            let mut file = std::fs::File::create_new(&temp).unwrap();
++            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
++            drop(file);
++            larp_hle::settings::load(temp.clone());
++            std::fs::remove_file(&temp).unwrap();
++            larp_hle::settings::lumifix_requested()
++        };
++        let on = "adaptive_gi_grid = on";
++        assert!(!load("quality plus", "", "ultra", "dlss"));
++        assert!(!load("quality plus", "adaptive_gi_grid = off", "ultra", "dlss"));
++        assert!(!load("quality plus", on, "high", "dlss"));
++        assert!(!load("quality plus", on, "ultra", "fsr"));
++        assert!(load("quality plus", on, "ultra", "dlss"));
++        larp_hle::dlss::prepare().expect("DLSS device setup");
++        assert_eq!(larp_hle::dlss::selected_dlss_size(0, 0), None);
++        for (mode, size, result) in [
++            ("quality", (2560, 1440), STOCK),
++            ("quality plus", (2704, 1520), STOCK),
++            ("ultra quality", (2960, 1664), WIDER),
++            ("native", (3840, 2160), WIDER),
++        ] {
++            assert!(load(mode, on, "ultra", "dlss"));
++            assert_eq!(larp_hle::dlss::selected_dlss_size(3840, 2160), Some(size));
++            let mut rows = [0xabab_abab_abab_ababu64; 128];
++            let i = 3 * 0x100 / 8;
++            rows[i] = STOCK;
++            let mut expected = rows;
++            expected[i] = result;
++            let base = std::ptr::addr_of_mut!(rows[i]) as usize - ULTRA_ROW;
++            // SAFETY: the aligned synthetic row is the only accessed location.
++            unsafe { on_first_output(base, 3840, 2160) };
++            assert_eq!(rows, expected);
++        }
++    }
++}

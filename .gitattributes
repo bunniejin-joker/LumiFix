@@ -1,0 +1,6 @@
+* text=auto
+.gitattributes text eol=lf
+*.md text eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol
+*.png binary
+LICENSE text eol=lf
